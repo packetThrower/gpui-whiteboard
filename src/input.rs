@@ -155,14 +155,6 @@ impl WhiteboardInputElement {
     }
 }
 
-impl IntoElement for WhiteboardInputElement {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
-}
-
 impl gpui::Element for WhiteboardInputElement {
     type RequestLayoutState = ();
     type PrepaintState = ();
