@@ -753,9 +753,6 @@ pub struct WhiteboardView {
     /// signature. Panning and zooming can reuse these directly.
     text_layout_cache: HashMap<u64, CachedTextLayout>,
     label_layout_cache: HashMap<u64, CachedLabelLayout>,
-    /// Pen strokes' cached tessellations, by element id — only the strokes
-    /// painted last frame are kept.
-    stroke_meshes: HashMap<u64, StrokeMesh>,
     tool: Tool,
     /// Keyboard focus — grabbed while editing a text element.
     focus: FocusHandle,
@@ -915,7 +912,6 @@ impl WhiteboardView {
             font: Font::default(),
             text_layout_cache: HashMap::new(),
             label_layout_cache: HashMap::new(),
-            stroke_meshes: HashMap::new(),
             tool: Tool::Pan,
             focus: cx.focus_handle(),
             editing: None,
@@ -6275,8 +6271,6 @@ impl Render for WhiteboardView {
             .collect();
         let text_layout_cache = &mut self.text_layout_cache;
         let label_layout_cache = &mut self.label_layout_cache;
-        let mut old_meshes = std::mem::take(&mut self.stroke_meshes);
-        let mut stroke_meshes: HashMap<u64, StrokeMesh> = HashMap::new();
         let mut layers: Vec<Layer> = Vec::new();
         let mut band: Vec<ElemPaint> = Vec::new();
         for e in self.scene.elements.iter_mut() {
@@ -6426,7 +6420,6 @@ impl Render for WhiteboardView {
                             selection,
                             sel_color: sel_fill,
                             decorations: layout.decorations.clone(),
-                            mesh: layout.mesh.clone(),
                         })
                     } else if is_closed_shape(kind)
                         && let Some((bx, by, bw, bh, rot)) = box_like(kind)
@@ -6486,7 +6479,6 @@ impl Render for WhiteboardView {
                             selection,
                             sel_color: sel_fill,
                             decorations: label_layout.text.decorations.clone(),
-                            mesh: label_layout.text.mesh.clone(),
                         })
                     } else {
                         None
@@ -6497,12 +6489,6 @@ impl Render for WhiteboardView {
                         fill,
                         text,
                         mindmap_connector_style: mindmap_connector_styles.get(&id).copied(),
-                        stroke_mesh: matches!(kind, ElementKind::Draw(_)).then(|| {
-                            stroke_meshes
-                                .entry(id)
-                                .or_insert_with(|| old_meshes.remove(&id).unwrap_or_default())
-                                .clone()
-                        }),
                     });
                 }
             }
@@ -6510,7 +6496,6 @@ impl Render for WhiteboardView {
         if !band.is_empty() {
             layers.push(Layer::Band(band));
         }
-        self.stroke_meshes = stroke_meshes;
 
         // The in-progress element previews in the current active color / fill.
         let pending_ink = self.active_stroke.map_or(ink, u32_to_hsla);
@@ -9177,27 +9162,22 @@ mod input_tests {
 
     #[gpui::test]
     fn enter_inserts_one_newline_and_typing_still_works(cx: &mut TestAppContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |_, cx| {
-                cx.new(|cx| {
-                    WhiteboardView::new(
-                        Scene::default(),
-                        Rc::new(|| WhiteboardStyle {
-                            bg: rgba(0xF7F7F5FF).into(),
-                            grid: rgba(0xCFCFCBFF).into(),
-                            text: rgba(0x6B6B66FF).into(),
-                            ink: rgba(0x1F1F23FF).into(),
-                            panel: rgba(0xFFFFFFFF).into(),
-                            panel_strong: rgba(0xFFFFFFFF).into(),
-                            accent: rgba(0xE8EEFDFF).into(),
-                            selection: rgba(0x2E6BE6FF).into(),
-                            swatches: vec![],
-                        }),
-                        cx,
-                    )
-                })
-            })
-            .unwrap()
+        let window = cx.add_window(|_, cx| {
+            WhiteboardView::new(
+                Scene::default(),
+                Rc::new(|| WhiteboardStyle {
+                    bg: rgba(0xF7F7F5FF).into(),
+                    grid: rgba(0xCFCFCBFF).into(),
+                    text: rgba(0x6B6B66FF).into(),
+                    ink: rgba(0x1F1F23FF).into(),
+                    panel: rgba(0xFFFFFFFF).into(),
+                    panel_strong: rgba(0xFFFFFFFF).into(),
+                    accent: rgba(0xE8EEFDFF).into(),
+                    selection: rgba(0x2E6BE6FF).into(),
+                    swatches: vec![],
+                }),
+                cx,
+            )
         });
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let board = window.root(&mut cx).unwrap();
@@ -9263,19 +9243,14 @@ mod board_tests {
         cx: &mut TestAppContext,
         read_only: bool,
     ) -> (Entity<WhiteboardView>, VisualTestContext) {
-        let window = cx.update(|cx| {
-            cx.open_window(Default::default(), |window, cx| {
-                cx.new(|cx| {
-                    let v = if read_only {
-                        WhiteboardView::new_read_only(Scene::default(), style(), cx)
-                    } else {
-                        WhiteboardView::new(Scene::default(), style(), cx)
-                    };
-                    v.focus.focus(window, cx);
-                    v
-                })
-            })
-            .unwrap()
+        let window = cx.add_window(|window, cx| {
+            let v = if read_only {
+                WhiteboardView::new_read_only(Scene::default(), style(), cx)
+            } else {
+                WhiteboardView::new(Scene::default(), style(), cx)
+            };
+            v.focus.focus(window, cx);
+            v
         });
         let mut cx = VisualTestContext::from_window(window.into(), cx);
         let view = window.root(&mut cx).unwrap();
