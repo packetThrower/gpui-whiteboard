@@ -2402,6 +2402,34 @@ impl WhiteboardView {
         self.mindmap_connector_style_for_element(kind) == Some(MindMapConnectorStyle::Bezier)
     }
 
+    /// Arm a move of the selection from world point `p` (a press on one of
+    /// its members, or inside a multi-selection's box). With `copy` (⌥),
+    /// duplicate in place first and move the copy.
+    fn arm_move(&mut self, p: [f32; 2], copy: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if copy {
+            self.duplicate_selection(0.0, window, cx);
+        }
+        self.drag_from = Some(p);
+        // Capture the primary element's top-left so the move can drive an
+        // absolute target (and snap it) without drifting.
+        self.move_origin = self
+            .selected
+            .first()
+            .and_then(|&pid| self.scene.elements.iter().find(|e| e.id == pid))
+            .map(|e| {
+                let (x, y, ..) = bbox(&e.kind);
+                [x, y]
+            })
+            .unwrap_or(p);
+        self.moved = false;
+    }
+
+    /// Does a click at world `p` (within `pad`) land on `e`? A mind map's
+    /// branch hits along the S-curve it's drawn as.
+    fn hits(&self, e: &Element, p: [f32; 2], pad: f32) -> bool {
+        hit_test_as(&e.kind, self.is_s_curve(&e.kind), p[0], p[1], pad)
+    }
+
     /// The world point at the center of the current viewport — where paste drops
     /// an image (the host has no access to the camera otherwise).
     pub fn viewport_center(&self) -> [f32; 2] {
@@ -3315,16 +3343,25 @@ impl WhiteboardView {
         });
     }
 
+    /// Close every popover — the color picker, tool / thickness / font
+    /// flyouts, templates, the context menu — so the one opening next is
+    /// the only one up. They open at overlapping spots.
+    fn close_popovers(&mut self) {
+        self.picker = None;
+        self.open_group = None;
+        self.width_open = false;
+        self.font_open = false;
+        self.templates_open = false;
+        self.context_menu = None;
+        self.ctx_text_sub = false;
+    }
+
     /// Open or close the color picker. Opening seeds the controls from the
     /// stroke color (selection's, else active, else a default).
     fn toggle_picker(&mut self, cx: &mut Context<Self>) {
-        self.open_group = None;
-        self.templates_open = false;
-        self.width_open = false;
-        self.font_open = false;
-        if self.picker.is_some() {
-            self.picker = None;
-        } else {
+        let open = self.picker.is_some();
+        self.close_popovers();
+        if !open {
             self.seed_picker(PickerTarget::Stroke);
         }
         cx.notify();
@@ -3332,12 +3369,9 @@ impl WhiteboardView {
 
     /// Open / close the thickness-preset flyout (closing the other popovers).
     fn toggle_width(&mut self, cx: &mut Context<Self>) {
-        self.picker = None;
-        self.open_group = None;
-        self.templates_open = false;
-        self.context_menu = None;
-        self.font_open = false;
-        self.width_open = !self.width_open;
+        let open = self.width_open;
+        self.close_popovers();
+        self.width_open = !open;
         cx.notify();
     }
 
@@ -3379,38 +3413,26 @@ impl WhiteboardView {
     /// Open the given tool category's flyout (or close it if already open).
     /// Closes the color picker so only one popover shows at a time.
     fn toggle_group(&mut self, group: ToolGroup, cx: &mut Context<Self>) {
-        self.picker = None;
-        self.templates_open = false;
-        self.width_open = false;
-        self.font_open = false;
-        self.open_group = if self.open_group == Some(group) {
-            None
-        } else {
-            Some(group)
-        };
+        let open = self.open_group == Some(group);
+        self.close_popovers();
+        self.open_group = (!open).then_some(group);
         cx.notify();
     }
 
     /// Open / close the templates gallery modal (closing the other popovers).
     fn toggle_templates(&mut self, cx: &mut Context<Self>) {
-        self.picker = None;
-        self.open_group = None;
-        self.width_open = false;
-        self.context_menu = None;
-        self.font_open = false;
-        self.templates_open = !self.templates_open;
+        let open = self.templates_open;
+        self.close_popovers();
+        self.templates_open = !open;
         cx.notify();
     }
 
     /// Open / close the font flyout (upload a face / revert to default), closing
     /// the other popovers.
     fn toggle_font(&mut self, cx: &mut Context<Self>) {
-        self.picker = None;
-        self.open_group = None;
-        self.width_open = false;
-        self.templates_open = false;
-        self.context_menu = None;
-        self.font_open = !self.font_open;
+        let open = self.font_open;
+        self.close_popovers();
+        self.font_open = !open;
         cx.notify();
     }
 
@@ -4141,7 +4163,7 @@ impl WhiteboardView {
                 .elements
                 .iter()
                 .rev()
-                .find(|element| hit_test(&element.kind, p[0], p[1], pad))
+                .find(|element| self.hits(element, p, pad))
                 .map(|element| element.id);
             if let Some(id) = hit {
                 self.tool = Tool::Select;
@@ -4324,12 +4346,13 @@ impl WhiteboardView {
                 .elements
                 .iter()
                 .rev()
-                .find(|e| hit_test(&e.kind, p[0], p[1], pad))
+                .find(|e| self.hits(e, p, pad))
                 .map(|e| e.id);
+            // Shift- or ⌘-click (Ctrl-click off macOS) adds to the selection.
+            let extend = ev.modifiers.shift || ev.modifiers.secondary(cx);
             match hit {
-                Some(id) if ev.modifiers.shift => {
-                    // Shift-click toggles membership (no move) — a whole group
-                    // at a time.
+                Some(id) if extend => {
+                    // Toggles membership (no move) — a whole group at a time.
                     let members = self.with_group(id);
                     if self.is_selected(id) {
                         self.selected.retain(|s| !members.contains(s));
@@ -4338,6 +4361,17 @@ impl WhiteboardView {
                     }
                     self.drag_from = None;
                 }
+                // A press anywhere inside a multi-selection's box, even on
+                // empty canvas between its members, moves it all (as in most
+                // drawing apps) rather than starting a marquee.
+                None if !extend
+                    && self.selected.len() > 1
+                    && self.selection_bbox().is_some_and(|(x0, y0, x1, y1)| {
+                        p[0] >= x0 - pad && p[0] <= x1 + pad && p[1] >= y0 - pad && p[1] <= y1 + pad
+                    }) =>
+                {
+                    self.arm_move(p, ev.modifiers.alt, window, cx);
+                }
                 Some(id) => {
                     // Click an unselected element selects only it (and its
                     // group); clicking one already in the selection keeps the
@@ -4345,27 +4379,11 @@ impl WhiteboardView {
                     if !self.is_selected(id) {
                         self.selected = self.with_group(id);
                     }
-                    // Alt-drag copies: duplicate in place and move the copy.
-                    if ev.modifiers.alt {
-                        self.duplicate_selection(0.0, window, cx);
-                    }
-                    self.drag_from = Some(p);
-                    // Capture the primary element's top-left so the move can drive
-                    // an absolute target (and snap it) without drifting.
-                    self.move_origin = self
-                        .selected
-                        .first()
-                        .and_then(|&pid| self.scene.elements.iter().find(|e| e.id == pid))
-                        .map(|e| {
-                            let (x, y, ..) = bbox(&e.kind);
-                            [x, y]
-                        })
-                        .unwrap_or(p);
-                    self.moved = false;
+                    self.arm_move(p, ev.modifiers.alt, window, cx);
                 }
                 None => {
                     // Empty space: clear (unless extending) and start a marquee.
-                    if !ev.modifiers.shift {
+                    if !extend {
                         self.selected.clear();
                     }
                     self.marquee = Some((p, p));
@@ -4564,7 +4582,7 @@ impl WhiteboardView {
             .elements
             .iter()
             .rev()
-            .find(|e| hit_test(&e.kind, p[0], p[1], pad))
+            .find(|e| self.hits(e, p, pad))
             .map(|e| e.id);
         match hit {
             Some(id) if !self.selected.contains(&id) => self.selected = self.with_group(id),
@@ -4579,6 +4597,7 @@ impl WhiteboardView {
             self.context_menu = None;
         } else {
             let b = self.bounds.get();
+            self.close_popovers();
             self.context_menu = Some(point(
                 ev.position.x - b.origin.x,
                 ev.position.y - b.origin.y,
@@ -5810,6 +5829,11 @@ impl WhiteboardView {
             // the host can paste a clipboard image instead.
             return self.try_paste(window, cx);
         }
+        if cmd && ks.key == "a" {
+            self.selected = self.scene.elements.iter().map(|e| e.id).collect();
+            cx.notify();
+            return true;
+        }
         if cmd && ks.key == "d" {
             if self.selected.is_empty() {
                 return false;
@@ -6726,6 +6750,17 @@ impl Render for WhiteboardView {
             .then(|| self.selection_bbox())
             .flatten()
             .map(|bb| (bb, self.group_rotatable()));
+        // Each member of a multi-selection gets its own outline.
+        let member_boxes: Vec<(f32, f32, f32, f32)> = if self.selected.len() > 1 {
+            self.scene
+                .elements
+                .iter()
+                .filter(|e| self.selected.contains(&e.id))
+                .map(|e| bbox(&e.kind))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let marquee = self.marquee;
         let alignment_guides = self.alignment_guides;
         let snap_target = self.connecting.and_then(|connection| {
@@ -8283,6 +8318,9 @@ impl Render for WhiteboardView {
                 }
                 // Group: resize handles without an enclosing blue frame, plus a
                 // shared rotate grip when the group can rotate.
+                for bb in &member_boxes {
+                    paint_member_outline(*bb, cam, bounds.origin, selection, window);
+                }
                 if let Some((bb, _can_rotate)) = group_sel {
                     let tl = to_screen(bb.0, bb.1, cam, bounds.origin);
                     let br = to_screen(bb.2, bb.3, cam, bounds.origin);
@@ -10303,6 +10341,146 @@ mod board_tests {
         // Clicking the first box ticks it.
         click(&mut cx, at(x + 4.0, y + 6.0));
         assert_eq!(text(&mut cx).0, "☑ milk\n☐ eggs\n• tea");
+    }
+
+    #[gpui::test]
+    fn multi_select_by_platform_click_and_select_all(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        for x in [100.0, 300.0, 500.0] {
+            cx.simulate_keystrokes("r");
+            drag(&mut cx, at(x, 100.0), at(x + 80.0, 160.0));
+        }
+        cx.simulate_keystrokes("v");
+        let ids: Vec<u64> = elements(&v, &cx).iter().map(|e| e.id).collect();
+        let sel = |cx: &VisualTestContext| {
+            let mut s = v.read_with(cx, |b, _| b.selected.clone());
+            s.sort();
+            s
+        };
+        // ⌘-click on macOS, Ctrl-click elsewhere, adds and removes.
+        let secondary = cx.update(|_, cx| Modifiers::secondary_key(cx));
+        let click_with = |cx: &mut VisualTestContext, p, m| {
+            cx.simulate_mouse_down(p, MouseButton::Left, m);
+            cx.simulate_mouse_up(p, MouseButton::Left, m);
+        };
+        click(&mut cx, at(140.0, 130.0));
+        click_with(&mut cx, at(340.0, 130.0), secondary);
+        assert_eq!(sel(&cx), vec![ids[0], ids[1]]);
+        click_with(&mut cx, at(140.0, 130.0), secondary);
+        assert_eq!(sel(&cx), vec![ids[1]], "toggles back out");
+        // Shift-click still adds.
+        click_with(&mut cx, at(540.0, 130.0), Modifiers::shift());
+        assert_eq!(sel(&cx), vec![ids[1], ids[2]]);
+        // ⌘A / Ctrl+A: everything.
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        assert_eq!(sel(&cx), ids);
+    }
+
+    #[gpui::test]
+    fn a_click_picks_the_line_under_it_not_a_curve_beside_it(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        cx.simulate_keystrokes("m");
+        click(&mut cx, at(600.0, 400.0));
+        cx.simulate_keystrokes("escape");
+        // A third branch on the root's left: the middle one runs straight,
+        // inside the curved neighbours' bounding boxes.
+        let root = elements(&v, &cx)
+            .into_iter()
+            .find(|e| e.mindmap.is_some_and(|m| m.parent.is_none()))
+            .unwrap()
+            .id;
+        v.update_in(&mut cx, |b, window, cx| {
+            b.add_mindmap_child(root, MindMapSide::Left, window, cx)
+        });
+        cx.simulate_keystrokes("escape");
+        let mut left: Vec<(u64, SegGeom)> = elements(&v, &cx)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                ElementKind::Arrow(s)
+                    if s.start_anchor
+                        .is_some_and(|a| a.element_id == root && a.connector == 3) =>
+                {
+                    Some((e.id, s))
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(left.len(), 3);
+        left.sort_by(|a, b| a.1.y2.total_cmp(&b.1.y2));
+        let (mid_id, mid) = left[1];
+        let p = mid.path(48, true)[24];
+        click(&mut cx, at(p[0], p[1]));
+        assert_eq!(v.read_with(&cx, |b, _| b.selected.clone()), vec![mid_id]);
+    }
+
+    #[gpui::test]
+    fn a_multi_selection_drags_from_anywhere_in_its_box(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        for (x, y) in [(100.0, 100.0), (400.0, 300.0)] {
+            cx.simulate_keystrokes("r");
+            drag(&mut cx, at(x, y), at(x + 80.0, y + 60.0));
+        }
+        cx.simulate_keystrokes("v");
+        cx.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-a"
+        } else {
+            "ctrl-a"
+        });
+        let before: Vec<(f32, f32, f32, f32)> = elements(&v, &cx)
+            .iter()
+            .map(|e| crate::geometry::bbox(&e.kind))
+            .collect();
+        // Empty canvas between the two, inside the selection's box.
+        drag(&mut cx, at(300.0, 200.0), at(350.0, 260.0));
+        let after: Vec<(f32, f32, f32, f32)> = elements(&v, &cx)
+            .iter()
+            .map(|e| crate::geometry::bbox(&e.kind))
+            .collect();
+        for (b, a) in before.iter().zip(&after) {
+            assert!(
+                (a.0 - b.0 - 50.0).abs() < 0.5 && (a.1 - b.1 - 60.0).abs() < 0.5,
+                "moved together: {b:?} → {a:?}"
+            );
+        }
+        assert_eq!(
+            v.read_with(&cx, |b, _| b.selected.len()),
+            2,
+            "still selected"
+        );
+        // Outside the box, a drag is a marquee again (and clears first).
+        drag(&mut cx, at(900.0, 600.0), at(950.0, 650.0));
+        assert!(v.read_with(&cx, |b, _| b.selected.is_empty()));
+    }
+
+    #[gpui::test]
+    fn opening_a_menu_closes_the_others(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        cx.simulate_keystrokes("r");
+        drag(&mut cx, at(100.0, 100.0), at(200.0, 200.0));
+        v.update(&mut cx, |b, cx| {
+            b.toggle_width(cx);
+            b.toggle_picker(cx);
+            assert!(b.picker.is_some() && !b.width_open);
+            b.toggle_group(ToolGroup::PagesImages, cx);
+            assert!(b.picker.is_none() && b.open_group.is_some());
+            b.toggle_font(cx);
+            assert!(b.open_group.is_none() && b.font_open);
+        });
+        // A right-click menu closes the flyout too.
+        cx.simulate_mouse_down(at(150.0, 150.0), MouseButton::Right, Modifiers::none());
+        cx.simulate_mouse_up(at(150.0, 150.0), MouseButton::Right, Modifiers::none());
+        v.read_with(&cx, |b, _| {
+            assert!(b.context_menu.is_some() && !b.font_open);
+        });
+        // And a flyout closes the right-click menu.
+        v.update(&mut cx, |b, cx| {
+            b.toggle_width(cx);
+            assert!(b.width_open && b.context_menu.is_none());
+        });
     }
 
     #[gpui::test]
