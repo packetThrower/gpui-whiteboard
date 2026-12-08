@@ -4089,10 +4089,16 @@ impl WhiteboardView {
             self.commit_text(window, cx);
         }
 
-        // Ctrl + left-drag always pans the canvas, regardless of the active tool
-        // or what's under the pointer. Reuses the same panning state as the Pan
-        // tool and middle-button drag.
-        if ev.modifiers.control {
+        // Ctrl + left-drag pans the canvas, whatever the active tool. Reuses
+        // the same panning state as the Pan tool and middle-button drag. Off
+        // macOS, Ctrl is also the add-to-selection key, so with Select a Ctrl
+        // press on an element selects it instead; on empty canvas it pans.
+        let ctrl_selects =
+            ev.modifiers.control && !cx.platform_info().is_mac() && self.tool == Tool::Select && {
+                let pad = SELECT_PAD / zoom;
+                self.scene.elements.iter().any(|e| self.hits(e, p, pad))
+            };
+        if ev.modifiers.control && !ctrl_selects {
             self.panning = true;
             self.last = ev.position;
             return;
@@ -10378,6 +10384,15 @@ mod board_tests {
             "ctrl-a"
         });
         assert_eq!(sel(&cx), ids);
+        // Ctrl-drag on empty canvas still pans, on every platform.
+        let cam =
+            |cx: &VisualTestContext| v.read_with(cx, |b, _| (b.scene.camera.x, b.scene.camera.y));
+        let before = cam(&cx);
+        let ctrl = Modifiers::control();
+        cx.simulate_mouse_down(at(800.0, 500.0), MouseButton::Left, ctrl);
+        cx.simulate_mouse_move(at(760.0, 470.0), MouseButton::Left, ctrl);
+        cx.simulate_mouse_up(at(760.0, 470.0), MouseButton::Left, ctrl);
+        assert_ne!(cam(&cx), before, "panned");
     }
 
     #[gpui::test]
