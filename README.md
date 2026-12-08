@@ -97,7 +97,7 @@ Published on [crates.io](https://crates.io/crates/gpui-whiteboard):
 
 ```toml
 [dependencies]
-gpui-whiteboard = "0.6"
+gpui-whiteboard = "0.7"
 ```
 
 > **gpui version:** the crate depends on GPUI as published on crates.io — the
@@ -547,7 +547,7 @@ and templates round-trip through your `SaveTemplateFn` + `set_templates`.
 
 ## Status
 
-Pre-1.0 (`0.6`). The scene JSON is forward-leaning — new fields use serde defaults, so
+Pre-1.0 (`0.7`). The scene JSON is forward-leaning — new fields use serde defaults, so
 older boards keep loading — but the API may still shift before 1.0. Performance note:
 elements are re-tessellated each paint (as GPUI's own `painting` examples do), but
 rendering is viewport-culled and text layouts are cached; a built-`Path` cache is
