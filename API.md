@@ -26,12 +26,16 @@ world-space `f32` (see [`Camera`](#camera)).
 | [`ElementKind`](#elementkind) | enum | 14 variants | What an element is (pen stroke, shape, text, …) |
 | [`Stroke`](#stroke) | struct | `{ points, width }` | Freehand pen geometry |
 | [`BoxGeom`](#boxgeom) | struct | `{ x, y, w, h, width, rotation }` | Box-shape geometry (rect/ellipse/…) |
-| [`SegGeom`](#seggeom) | struct | `{ x1, y1, x2, y2, width, style, start_anchor, end_anchor, bend, bend_at }` | Line / arrow geometry, straight or curved |
+| [`SegGeom`](#seggeom) | struct | `{ x1, y1, x2, y2, width, style, start_anchor, end_anchor, bend, bend_at, bend_l, bend_r }` | Line / arrow geometry: straight, curved or wavy |
 | [`SegGeom::control`](#seggeom) | method | `fn control(&self) -> Option<[f32; 2]>` | The curve's Bézier control point (`None` when straight) |
 | [`SegGeom::bend_point`](#seggeom) | method | `fn bend_point(&self) -> [f32; 2]` | The curve's peak, where the bend handle sits |
 | [`SegGeom::bend_toward`](#seggeom) | method | `fn bend_toward(&self, p: [f32; 2]) -> f32` | The `bend` that puts the peak nearest `p` |
 | [`SegGeom::bend_at_toward`](#seggeom) | method | `fn bend_at_toward(&self, p: [f32; 2]) -> f32` | The `bend_at` that slides the peak toward `p` |
 | [`SegGeom::points`](#seggeom) | method | `fn points(&self, n: usize) -> Vec<[f32; 2]>` | Sample the line or curve |
+| [`SegGeom::wavy`](#seggeom) | method | `fn wavy(&self) -> bool` | Whether a side bend dot has moved |
+| [`SegGeom::bend_handles`](#seggeom) | method | `fn bend_handles(&self, s_curve: bool) -> [[f32; 2]; 3]` | The three bend dots (left, middle, right) |
+| [`SegGeom::bend_toward_at`](#seggeom) | method | `fn bend_toward_at(&self, which: usize, p: [f32; 2], s_curve: bool) -> f32` | The bend that puts dot `which` nearest `p` |
+| [`SegGeom::path`](#seggeom) | method | `fn path(&self, n: usize, s_curve: bool) -> Vec<[f32; 2]>` | Sample the line as painted (a mind map's S-curve too) |
 | [`SegmentStyle`](#segmentstyle) | enum | `Solid \| Dashed` | A line/arrow's stroke style |
 | [`SegmentAnchor`](#segmentanchor) | struct | `{ element_id, connector }` | A segment endpoint bound to a shape |
 | [`MindMapNodeMeta`](#mindmapnodemeta) | struct | `{ parent, side, order, root_direction, connector_style }` | Mind-map metadata on an element |
@@ -360,6 +364,8 @@ pub struct SegGeom {
     pub end_anchor: Option<SegmentAnchor>,   // serde default: None
     pub bend: f32,                           // serde default: 0 (straight)
     pub bend_at: f32,                        // serde default: 0.5 (symmetric)
+    pub bend_l: f32,                         // serde default: 0
+    pub bend_r: f32,                         // serde default: 0
 }
 
 impl SegGeom {
@@ -368,11 +374,15 @@ impl SegGeom {
     pub fn bend_toward(&self, p: [f32; 2]) -> f32;
     pub fn bend_at_toward(&self, p: [f32; 2]) -> f32;
     pub fn points(&self, n: usize) -> Vec<[f32; 2]>;
+    pub fn wavy(&self) -> bool;
+    pub fn bend_handles(&self, s_curve: bool) -> [[f32; 2]; 3];
+    pub fn bend_toward_at(&self, which: usize, p: [f32; 2], s_curve: bool) -> f32;
+    pub fn path(&self, n: usize, s_curve: bool) -> Vec<[f32; 2]>;
 }
 ```
 
 A directed segment (line / arrow), world-space. An arrow's head sits at
-`(x2, y2)`. All five newer fields are serde-defaulted, so boards saved before
+`(x2, y2)`. All seven newer fields are serde-defaulted, so boards saved before
 they existed keep loading.
 
 **Fields**
@@ -386,13 +396,18 @@ they existed keep loading.
 | `start_anchor`, `end_anchor` | `Option<SegmentAnchor>` | When set, the endpoint is BOUND to a shape's connector point and follows it as the shape moves/resizes/rotates; moving the segment itself detaches. Endpoints snap to hovered connector points while drawing. |
 | `bend` | `f32` | How far the line bows: the curve's middle sits `bend × length` off the straight line's middle (the sign picks the side). Relative to the length, so a bound curve keeps its shape as its shapes move. `0` = straight; omitted from JSON when 0. Drawn as a quadratic Bézier. |
 | `bend_at` | `f32` | Where along the line the curve peaks, as a fraction from `(x1, y1)`: `0.5` = symmetric (omitted from JSON). Off-center skews the curve toward that end; the handle stays its apex (farthest point from the line). Clamped to 0.25–0.75, where the curve never overshoots an end. |
+| `bend_l`, `bend_r` | `f32` | The side bend dots, halfway from each end to the middle dot: how far each pushes the line off its base path, × length, like `bend`. With either non-zero the line is a smooth wave through all three dots (an S, a zig-zag) instead of `bend`'s single arc. `0` omitted from JSON. |
 
 **Methods** — `control` is the curve's Bézier control point (`None` when
 straight); `bend_point` is the curve's peak, where the bend handle sits;
 `bend_toward(p)` is the `bend` that puts the peak nearest `p` (keeping
 `bend_at`); `bend_at_toward(p)` slides the peak along the line toward `p` (0.25–0.75); `points(n)`
 samples `n + 1` points along the line, ends included (just the two ends when
-straight).
+straight). `bend_handles(s_curve)` gives the three bend dots (left, middle,
+right) and `bend_toward_at(which, p, s_curve)` the bend that puts dot `which`
+(0 left, 1 middle, 2 right) nearest `p`; `path(n, s_curve)` samples the line as
+painted. `s_curve` is for a mind map's S-shaped branch, whose dots ride the
+S-curve instead of the straight chord.
 
 ---
 

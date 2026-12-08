@@ -651,7 +651,8 @@ struct GroupResizing {
 #[derive(Clone, Copy)]
 struct EndpointDrag {
     id: u64,
-    /// Which endpoint: 0 = (x1,y1), 1 = (x2,y2); 2 = the bend handle.
+    /// Which endpoint: 0 = (x1,y1), 1 = (x2,y2); 2 = the middle bend dot,
+    /// 3 / 4 = the side ones (toward (x1,y1) / (x2,y2)).
     which: usize,
 }
 
@@ -1482,6 +1483,8 @@ impl WhiteboardView {
                     end_anchor: Some(end_anchor),
                     bend: 0.0,
                     bend_at: 0.5,
+                    bend_l: 0.0,
+                    bend_r: 0.0,
                 }),
                 stroke,
                 fill: None,
@@ -1598,6 +1601,8 @@ impl WhiteboardView {
                     end_anchor: Some(end_anchor),
                     bend: 0.0,
                     bend_at: 0.5,
+                    bend_l: 0.0,
+                    bend_r: 0.0,
                 }),
                 stroke,
                 fill: None,
@@ -2125,7 +2130,14 @@ impl WhiteboardView {
     }
 
     fn relayout_mindmap_tree(&mut self, root_id: u64) {
-        let zoom = self.scene.camera.zoom.max(MIN_ZOOM);
+        // Spaced for the zoom the map was made at (read off its branch nodes'
+        // size), so growing it while zoomed doesn't re-space the whole map.
+        // ponytail: a hand-resized branch skews this; store the scale on the
+        // root if that turns up.
+        let zoom = self
+            .mindmap_peer_box(root_id)
+            .map_or(self.scene.camera.zoom, |(w, ..)| MINDMAP_NODE_W / w)
+            .max(MIN_ZOOM);
         let mut moved = vec![root_id];
         self.relayout_mindmap_subtree(root_id, &mut moved, zoom);
         self.sync_mindmap_links_for_root(root_id);
@@ -2155,8 +2167,13 @@ impl WhiteboardView {
         let zoom = self.scene.camera.zoom.max(MIN_ZOOM);
         let id = self.next_id;
         self.next_id += 1;
-        let w = MINDMAP_NODE_W / zoom;
-        let h = MINDMAP_NODE_H / zoom;
+        // Sized like the map's other branches (drawn at whatever zoom the map
+        // was made at), not at today's zoom.
+        let (w, h, border) = self.mindmap_peer_box(parent).unwrap_or((
+            MINDMAP_NODE_W / zoom,
+            MINDMAP_NODE_H / zoom,
+            NIB / zoom,
+        ));
         let (x, y) = self
             .scene
             .elements
@@ -2181,7 +2198,7 @@ impl WhiteboardView {
                 y,
                 w,
                 h,
-                width: NIB / zoom,
+                width: border,
                 rotation: 0.0,
             }),
             stroke: Some(0x2563ebff),
@@ -2198,6 +2215,48 @@ impl WhiteboardView {
                 connector_style: MindMapConnectorStyle::Bezier,
             }),
         });
+        self.push_mindmap_link(parent, id, side);
+        if let Some(root_id) = self.mindmap_root_of(parent) {
+            self.relayout_mindmap_tree(root_id);
+        }
+        id
+    }
+
+    /// The arrow from mind-map node `parent` to its child `child` on `side`,
+    /// anchored at both ends (painted as the map's connector style).
+    /// `(w, h, border width)` of a branch node in `parent`'s map — what a new
+    /// node there should match. `None` while the map has only its root.
+    fn mindmap_peer_box(&self, parent: u64) -> Option<(f32, f32, f32)> {
+        let root = self.mindmap_root_of(parent);
+        self.scene.elements.iter().find_map(|e| match &e.kind {
+            ElementKind::RoundRect(b)
+                if e.mindmap.is_some_and(|m| m.parent.is_some())
+                    && self.mindmap_root_of(e.id) == root =>
+            {
+                Some((b.w, b.h, b.width))
+            }
+            _ => None,
+        })
+    }
+
+    fn push_mindmap_link(&mut self, parent: u64, child: u64, side: MindMapSide) {
+        let zoom = self.scene.camera.zoom.max(MIN_ZOOM);
+        // As thick as the map's other branch lines.
+        let root = self.mindmap_root_of(parent);
+        let width = self
+            .scene
+            .elements
+            .iter()
+            .find_map(|e| match &e.kind {
+                ElementKind::Line(s) | ElementKind::Arrow(s)
+                    if s.start_anchor
+                        .is_some_and(|a| self.mindmap_root_of(a.element_id) == root) =>
+                {
+                    Some(s.width)
+                }
+                _ => None,
+            })
+            .unwrap_or(NIB / zoom);
         let start_anchor = SegmentAnchor {
             element_id: parent,
             connector: match side {
@@ -2206,14 +2265,15 @@ impl WhiteboardView {
             },
         };
         let end_anchor = SegmentAnchor {
-            element_id: id,
+            element_id: child,
             connector: match side {
                 MindMapSide::Right => 3,
                 MindMapSide::Left => 1,
             },
         };
-        let [x1, y1] = connector_world_pos_in(&self.scene.elements, start_anchor).unwrap_or([x, y]);
-        let [x2, y2] = connector_world_pos_in(&self.scene.elements, end_anchor).unwrap_or([x, y]);
+        let [x1, y1] =
+            connector_world_pos_in(&self.scene.elements, start_anchor).unwrap_or_default();
+        let [x2, y2] = connector_world_pos_in(&self.scene.elements, end_anchor).unwrap_or_default();
         let line_id = self.next_id;
         self.next_id += 1;
         self.scene.elements.push(Element {
@@ -2223,12 +2283,14 @@ impl WhiteboardView {
                 y1,
                 x2,
                 y2,
-                width: NIB / zoom,
+                width,
                 style: SegmentStyle::Solid,
                 start_anchor: Some(start_anchor),
                 end_anchor: Some(end_anchor),
                 bend: 0.0,
                 bend_at: 0.5,
+                bend_l: 0.0,
+                bend_r: 0.0,
             }),
             stroke: Some(0x2563ebff),
             fill: None,
@@ -2238,10 +2300,44 @@ impl WhiteboardView {
             group: None,
             mindmap: None,
         });
-        if let Some(root_id) = self.mindmap_root_of(parent) {
-            self.relayout_mindmap_tree(root_id);
-        }
-        id
+    }
+
+    /// The side a press on connector button `index` of node `id` grows a
+    /// mind map toward: a + on the right (1) / left (3) where the node can
+    /// have children — a root per its direction, a branch on its own side.
+    fn mindmap_grow_side(&self, id: u64, index: usize) -> Option<MindMapSide> {
+        let meta = self.mindmap_meta(id)?;
+        let side = match index {
+            1 => MindMapSide::Right,
+            3 => MindMapSide::Left,
+            _ => return None,
+        };
+        let ok = match meta.parent {
+            Some(_) => meta.side == side,
+            None => !matches!(
+                (meta.root_direction, side),
+                (MindMapRootDirection::Left, MindMapSide::Right)
+                    | (MindMapRootDirection::Right, MindMapSide::Left)
+            ),
+        };
+        ok.then_some(side)
+    }
+
+    /// A new, empty child of `parent` on `side`, last in line, ready to type.
+    fn add_mindmap_child(
+        &mut self,
+        parent: u64,
+        side: MindMapSide,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.push_undo();
+        let order = self.mindmap_children(parent, side).len();
+        let id = self.create_mindmap_node(parent, side, order, "");
+        self.selected = vec![id];
+        self.begin_text_edit(id, 0, window, cx);
+        self.dirty = true;
+        cx.notify();
     }
 
     fn add_mindmap_relative(
@@ -2297,6 +2393,12 @@ impl WhiteboardView {
             (Some(a), Some(b)) if a == b => Some(self.mindmap_connector_style_for_root(a)),
             _ => None,
         }
+    }
+
+    /// Is this line a mind map's S-shaped branch? Its bend dots then ride the
+    /// S-curve instead of the straight chord.
+    fn is_s_curve(&self, kind: &ElementKind) -> bool {
+        self.mindmap_connector_style_for_element(kind) == Some(MindMapConnectorStyle::Bezier)
     }
 
     /// The world point at the center of the current viewport — where paste drops
@@ -2933,6 +3035,10 @@ impl WhiteboardView {
         }
         self.open_group = None;
         self.push_undo();
+        // A mind-map node selected before the paste: where a copied branch grows.
+        let target = self
+            .selected_single()
+            .filter(|&id| self.is_mindmap_node(id));
         // Center the (origin-normalized) group on `at`, or in the viewport.
         let b = self.bounds.get();
         let cam = self.scene.camera;
@@ -2981,11 +3087,83 @@ impl WhiteboardView {
             new_ids.push(c.id);
             self.scene.elements.push(c);
         }
+        self.graft_pasted_branches(elems, &ids, target);
+        new_ids.retain(|id| self.scene.elements.iter().any(|e| e.id == *id));
         self.selected = new_ids;
         self.tool = Tool::Select;
         self.dirty = true;
         self.flush(window, cx);
         cx.notify();
+    }
+
+    /// After a paste: a copied mind-map branch (a node whose parent wasn't
+    /// copied) grows under `target`, the mind-map node selected before the
+    /// paste — or beside the original when `target` is part of the copy
+    /// itself (paste right after copy, ⌘D). With no target it starts its own
+    /// map. Either way the copied line into it, cut loose from the old
+    /// parent, goes: a new one links the new parent.
+    fn graft_pasted_branches(
+        &mut self,
+        elems: &[Element],
+        ids: &std::collections::HashMap<u64, u64>,
+        target: Option<u64>,
+    ) {
+        for e in elems {
+            let Some(meta) = e.mindmap else { continue };
+            let Some(old_parent) = meta.parent.filter(|p| !ids.contains_key(p)) else {
+                continue;
+            };
+            let top = ids[&e.id];
+            // The copied line into it, now anchored at one end only.
+            self.scene.elements.retain(|el| match &el.kind {
+                ElementKind::Line(s) | ElementKind::Arrow(s) => {
+                    let ends = [s.start_anchor, s.end_anchor].map(|a| a.map(|a| a.element_id));
+                    !(ends.contains(&Some(top)) && ends.contains(&None))
+                }
+                _ => true,
+            });
+            let parent = match target {
+                Some(t) if ids.contains_key(&t) => {
+                    Some(old_parent).filter(|&p| self.is_mindmap_node(p))
+                }
+                t => t,
+            };
+            let Some(parent) = parent else { continue };
+            // A child of a branch takes its side; of a root, keeps its own.
+            let side = self
+                .mindmap_meta(parent)
+                .filter(|m| m.parent.is_some())
+                .map_or(meta.side, |m| m.side);
+            let order = self.mindmap_children(parent, side).len();
+            let subtree: Vec<u64> = ids
+                .values()
+                .copied()
+                .filter(|&id| {
+                    let mut cur = Some(id);
+                    while let Some(c) = cur {
+                        if c == top {
+                            return true;
+                        }
+                        cur = self.mindmap_meta(c).and_then(|m| m.parent);
+                    }
+                    false
+                })
+                .collect();
+            for el in &mut self.scene.elements {
+                if let Some(m) = el.mindmap.as_mut().filter(|_| subtree.contains(&el.id)) {
+                    m.side = side;
+                    if el.id == top {
+                        m.parent = Some(parent);
+                        m.order = order;
+                    }
+                }
+            }
+            self.push_mindmap_link(parent, top, side);
+            if let Some(root) = self.mindmap_root_of(parent) {
+                self.sync_mindmap_links_for_root(root);
+                self.relayout_mindmap_tree(root);
+            }
+        }
     }
 
     /// Copy the selection to the clipboard via the host's `on_copy` hook (the
@@ -3418,9 +3596,9 @@ impl WhiteboardView {
         }
 
         if let ElementKind::Line(s) | ElementKind::Arrow(s) = kind {
-            // `which` 2 is the bend handle at the curve's middle.
-            let [bx, by] = s.bend_point();
-            for (which, (wx, wy)) in [(s.x1, s.y1), (s.x2, s.y2), (bx, by)]
+            // `which` 2 is the middle bend dot, 3 and 4 the side ones.
+            let [l, m, r] = s.bend_handles(self.is_s_curve(kind));
+            for (which, [wx, wy]) in [[s.x1, s.y1], [s.x2, s.y2], m, l, r]
                 .into_iter()
                 .enumerate()
             {
@@ -3577,6 +3755,8 @@ impl WhiteboardView {
             end_anchor: None,
             bend,
             bend_at: 0.5,
+            bend_l: 0.0,
+            bend_r: 0.0,
         };
         Some(if arrow {
             ElementKind::Arrow(seg)
@@ -4063,6 +4243,10 @@ impl WhiteboardView {
             // A connector point on a hovered shape starts drawing a line from that
             // exact side/midpoint without switching away from Select.
             if let Some(cp) = self.connector_at(ev.position) {
+                if let Some(side) = self.mindmap_grow_side(cp.id, cp.index) {
+                    self.add_mindmap_child(cp.id, side, window, cx);
+                    return;
+                }
                 let width = self.active_width / zoom;
                 self.pending = Some(Pending {
                     anchor: cp.pos,
@@ -4080,6 +4264,8 @@ impl WhiteboardView {
                         end_anchor: None,
                         bend: 0.0,
                         bend_at: 0.5,
+                        bend_l: 0.0,
+                        bend_r: 0.0,
                     }),
                 });
                 self.connecting = Some(ConnectDrag { from: cp });
@@ -4686,21 +4872,34 @@ impl WhiteboardView {
         // Dragging a line/arrow endpoint (Shift snaps the angle to 45°, Option
         // snaps the endpoint to the grid).
         if let Some(ep) = self.endpoint
-            && ep.which == 2
+            && ep.which >= 2
         {
-            // The bend handle: the curve's peak follows the pointer across the
-            // line (near it, it snaps straight); with Shift it also slides
-            // along the line, moving the peak (snapping back to the middle).
+            // A bend dot follows the pointer across the line (near it, it
+            // snaps flat). The middle one with Shift also slides along a
+            // straight line, moving the peak (snapping back to the middle).
             let cur = self.event_to_world(ev.position);
+            let s_curve = self
+                .scene
+                .elements
+                .iter()
+                .find(|e| e.id == ep.id)
+                .is_some_and(|e| self.is_s_curve(&e.kind));
             if let Some(e) = self.scene.elements.iter_mut().find(|e| e.id == ep.id)
                 && let ElementKind::Line(s) | ElementKind::Arrow(s) = &mut e.kind
             {
-                if ev.modifiers.shift {
+                if ep.which == 2 && ev.modifiers.shift && !s_curve {
                     let at = s.bend_at_toward(cur);
                     s.bend_at = if (at - 0.5).abs() < 0.03 { 0.5 } else { at };
                 }
-                let bend = s.bend_toward(cur);
-                s.bend = if bend.abs() < 0.03 { 0.0 } else { bend };
+                let dot = [1, 0, 2][ep.which - 2];
+                // A side dot leaving a single arc: the wave starts from the
+                // arc's own shape, so nothing jumps.
+                if dot != 1 && !s.wavy() {
+                    [s.bend_l, s.bend_r] = s.side_bends(s_curve);
+                }
+                let bend = s.bend_toward_at(dot, cur, s_curve);
+                let bend = if bend.abs() < 0.03 { 0.0 } else { bend };
+                *[&mut s.bend_l, &mut s.bend, &mut s.bend_r][dot] = bend;
             }
             cx.notify();
             return;
@@ -5631,6 +5830,15 @@ impl WhiteboardView {
             self.set_tool(tool, cx);
             return true;
         }
+        // A selected mind-map node grows the map: Tab adds a child, Enter a
+        // sibling — as they do while typing in one.
+        if let ("tab" | "enter", Some(id)) = (
+            ks.key.as_str(),
+            self.selected_single()
+                .filter(|&id| self.is_mindmap_node(id)),
+        ) {
+            return self.add_mindmap_relative(id, ks.key == "enter", window, cx);
+        }
         match ks.key.as_str() {
             "backspace" | "delete" => self.delete_selected(window, cx),
             "escape" if !self.selected.is_empty() => {
@@ -5692,12 +5900,14 @@ impl WhiteboardView {
             return;
         }
         // Enter on one selected text box or shape edits it, caret at the end,
-        // like a double-click.
+        // like a double-click — except a mind-map node, where Enter adds a
+        // sibling (see `handle_shortcut`).
         let ks = &ev.keystroke;
         if self.editing.is_none()
             && ks.key == "enter"
             && !(ks.modifiers.platform || ks.modifiers.control || ks.modifiers.alt)
             && let [id] = self.selected[..]
+            && !self.is_mindmap_node(id)
             && let Some(tg) = self.edit_target(id)
         {
             self.editing = Some(id);
@@ -6510,7 +6720,7 @@ impl Render for WhiteboardView {
             .selected_single()
             .filter(|id| Some(*id) != self.editing)
             .and_then(|id| self.scene.elements.iter().find(|e| e.id == id))
-            .map(|e| e.kind.clone());
+            .map(|e| (e.kind.clone(), self.is_s_curve(&e.kind)));
         let group_sel = (self.selected.len() > 1)
             .then(|| self.selection_bbox())
             .flatten()
@@ -6543,7 +6753,14 @@ impl Render for WhiteboardView {
                 include_bytes!("../assets/icons/left.svg"),
             ),
         ];
+        const PLUS_ICON: (&str, &[u8]) = (
+            "wb-mindmap-plus",
+            include_bytes!("../assets/icons/plus.svg"),
+        );
+        let sel_id = self.selected_single();
         let connector_buttons: Vec<gpui::AnyElement> = single_sel
+            .as_ref()
+            .map(|(k, _)| k)
             .as_ref()
             .filter(|_| self.connecting.is_none() && self.pending.is_none())
             .filter(|kind| connector_capable(kind))
@@ -6552,7 +6769,13 @@ impl Render for WhiteboardView {
                     .into_iter()
                     .enumerate()
                     .map(|(index, center)| {
-                        let (key, bytes) = CONNECTOR_ICONS[index];
+                        // A mind-map node's growth sides show + (adds a child).
+                        let grows = sel_id.and_then(|id| self.mindmap_grow_side(id, index));
+                        let (key, bytes) = if grows.is_some() {
+                            PLUS_ICON
+                        } else {
+                            CONNECTOR_ICONS[index]
+                        };
                         div()
                             .id(("wb-connector-button", index))
                             .absolute()
@@ -6577,6 +6800,8 @@ impl Render for WhiteboardView {
             .unwrap_or_default();
         const ROTATE_ICON: &[u8] = include_bytes!("../assets/icons/refresh.svg");
         let rotate_position = single_sel
+            .as_ref()
+            .map(|(k, _)| k)
             .as_ref()
             .filter(|kind| rotatable(kind))
             .map(|kind| rotate_handle_screen(kind, cam, board_bounds.origin))
@@ -8049,8 +8274,8 @@ impl Render for WhiteboardView {
                         window,
                     );
                 }
-                if let Some(k) = &single_sel {
-                    paint_selection(k, cam, bounds.origin, selection, window);
+                if let Some((k, s_curve)) = &single_sel {
+                    paint_selection(k, *s_curve, cam, bounds.origin, selection, window);
                 }
                 if let Some((kind, active)) = &snap_target {
                     paint_snap_points(kind, *active, cam, bounds.origin, selection, window);
@@ -8430,6 +8655,8 @@ mod tests {
                         end_anchor: None,
                         bend: 0.0,
                         bend_at: 0.5,
+                        bend_l: 0.0,
+                        bend_r: 0.0,
                     }),
                     stroke: None,
                     fill: None,
@@ -8745,6 +8972,8 @@ mod tests {
             end_anchor: None,
             bend: 0.0,
             bend_at: 0.5,
+            bend_l: 0.0,
+            bend_r: 0.0,
         });
         assert_eq!(bbox(&k), (0.0, 0.0, 10.0, 4.0));
         translate(&mut k, 5.0, -2.0);
@@ -8940,6 +9169,8 @@ mod tests {
             end_anchor: None,
             bend: 0.0,
             bend_at: 0.5,
+            bend_l: 0.0,
+            bend_r: 0.0,
         });
         rotate_element(&mut seg, 0.0, 0.0, FRAC_PI_2);
         match seg {
@@ -10138,6 +10369,244 @@ mod board_tests {
                 .to_svg(None, |_| None)
         });
         assert!(svg.contains('Q'), "a quadratic curve in the SVG");
+    }
+
+    #[gpui::test]
+    fn side_bend_dots_make_a_wave(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        let seg = |cx: &mut VisualTestContext| match elements(&v, cx)[0].kind {
+            ElementKind::Line(s) | ElementKind::Arrow(s) => s,
+            _ => panic!("a segment"),
+        };
+        cx.simulate_keystrokes("l");
+        drag(&mut cx, at(100.0, 200.0), at(300.0, 200.0));
+        cx.simulate_keystrokes("v");
+        click(&mut cx, at(150.0, 200.0));
+        // Three dots on a straight line: a quarter, half and three quarters along.
+        let [l, m, r] = seg(&mut cx).bend_handles(false);
+        assert_eq!([l[0], m[0], r[0]], [150.0, 200.0, 250.0]);
+        // Left dot up, right dot down: an S through both.
+        drag(&mut cx, at(l[0], l[1]), at(150.0, 170.0));
+        drag(&mut cx, at(r[0], r[1]), at(250.0, 230.0));
+        let s = seg(&mut cx);
+        assert!(s.wavy() && s.bend == 0.0, "{s:?}");
+        let [l, m, r] = s.bend_handles(false);
+        assert!((l[1] - 170.0).abs() < 1.0 && (r[1] - 230.0).abs() < 1.0);
+        assert!((m[1] - 200.0).abs() < 0.01, "the middle stays put");
+        let pts = s.points(48);
+        let near = |p: [f32; 2]| pts.iter().any(|q| (q[0] - p[0]).hypot(q[1] - p[1]) < 3.0);
+        assert!(
+            near(l) && near(m) && near(r),
+            "the wave runs through the dots"
+        );
+        assert_eq!((pts[0], pts[48]), ([100.0, 200.0], [300.0, 200.0]));
+        // Bounds take in the wave; exports draw it.
+        let (_, y0, _, y1) = crate::geometry::bbox(&elements(&v, &cx)[0].kind);
+        assert!(y0 < 172.0 && y1 > 228.0, "{y0} {y1}");
+        let svg = v.read_with(&cx, |b, _| {
+            b.scene()
+                .to_drawing(&b.font, gpui::black())
+                .unwrap()
+                .to_svg(None, |_| None)
+        });
+        assert!(!svg.contains('Q'), "a wave, not one arc");
+        // Back near the line, a side dot snaps flat.
+        drag(&mut cx, at(l[0], l[1]), at(150.0, 201.0));
+        assert_eq!(seg(&mut cx).bend_l, 0.0);
+    }
+
+    #[gpui::test]
+    fn side_dots_sit_on_an_arc_and_leave_it_smoothly(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        let seg = |cx: &mut VisualTestContext| match elements(&v, cx)[0].kind {
+            ElementKind::Line(s) | ElementKind::Arrow(s) => s,
+            _ => panic!("a segment"),
+        };
+        v.update(&mut cx, |b, cx| b.set_tool(Tool::CurvedArrow, cx));
+        drag(&mut cx, at(100.0, 400.0), at(400.0, 400.0));
+        let s = seg(&mut cx);
+        let on = |s: &SegGeom, p: [f32; 2]| {
+            s.points(96)
+                .iter()
+                .map(|q| (q[0] - p[0]).hypot(q[1] - p[1]))
+                .fold(f32::MAX, f32::min)
+        };
+        let [l, m, r] = s.bend_handles(false);
+        for d in [l, m, r] {
+            assert!(on(&s, d) < 1.5, "{d:?} is on the arc");
+        }
+        // Nudging a side dot keeps the rest where it was: the wave starts
+        // from the arc.
+        cx.simulate_keystrokes("v");
+        click(&mut cx, at(m[0], m[1]));
+        drag(&mut cx, at(l[0], l[1]), at(l[0], l[1] + 4.0));
+        let w = seg(&mut cx);
+        assert!(w.wavy());
+        let [_, m2, r2] = w.bend_handles(false);
+        assert!(
+            (m2[1] - m[1]).abs() < 0.01 && (r2[1] - r[1]).abs() < 0.5,
+            "{r:?} {r2:?}"
+        );
+        assert!(on(&w, r2) < 1.5 && on(&w, m2) < 1.5);
+    }
+
+    /// A seeded map's branch: (branch node, its incoming line).
+    fn mind_map_branch(v: &Entity<WhiteboardView>, cx: &VisualTestContext) -> (Element, Element) {
+        let els = elements(v, cx);
+        let node = els
+            .iter()
+            .find(|e| e.mindmap.is_some_and(|m| m.parent.is_some()))
+            .expect("a branch node")
+            .clone();
+        let line = els
+            .iter()
+            .find(|e| {
+                matches!(&e.kind, ElementKind::Line(s) | ElementKind::Arrow(s)
+                    if s.end_anchor.is_some_and(|a| a.element_id == node.id))
+            })
+            .expect("its line")
+            .clone();
+        (node, line)
+    }
+
+    #[gpui::test]
+    fn mind_map_branch_bends_along_its_s_curve(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        cx.simulate_keystrokes("m");
+        click(&mut cx, at(600.0, 400.0));
+        cx.simulate_keystrokes("escape");
+        let (_, line) = mind_map_branch(&v, &cx);
+        let ElementKind::Arrow(s) = line.kind else {
+            panic!("an arrow")
+        };
+        let [_, m, r] = s.bend_handles(true);
+        click(&mut cx, at(m[0], m[1]));
+        assert_eq!(v.read_with(&cx, |b, _| b.selected.clone()), vec![line.id]);
+        drag(&mut cx, at(r[0], r[1]), at(r[0], r[1] - 20.0));
+        let el = elements(&v, &cx)
+            .into_iter()
+            .find(|e| e.id == line.id)
+            .unwrap();
+        let ElementKind::Arrow(s) = el.kind else {
+            panic!("an arrow")
+        };
+        assert!(s.bend_r != 0.0 && s.bend == 0.0, "{s:?}");
+        assert!(
+            v.read_with(&cx, |b, _| b.is_s_curve(&el.kind)),
+            "still a mind-map branch"
+        );
+        // The dot moves toward the pointer (across the chord) and stays on
+        // the painted S-curve.
+        let [_, m2, r2] = s.bend_handles(true);
+        assert!(r2[1] < r[1] - 5.0, "{r:?} → {r2:?}");
+        assert_eq!(m2, m, "the other dots stay");
+        let pts = s.path(96, true);
+        assert!(pts.iter().any(|q| (q[0] - r2[0]).hypot(q[1] - r2[1]) < 3.0));
+    }
+
+    #[gpui::test]
+    fn a_pasted_mind_map_branch_grows_where_selected(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        cx.simulate_keystrokes("m");
+        click(&mut cx, at(600.0, 400.0));
+        cx.simulate_keystrokes("escape");
+        let (node, line) = mind_map_branch(&v, &cx);
+        let root = v.read_with(&cx, |b, _| b.mindmap_root_of(node.id)).unwrap();
+        let json = v.update(&mut cx, |b, _| {
+            b.selected = vec![node.id, line.id];
+            b.selection_json().unwrap()
+        });
+        // Onto the root: a new branch of the same map, linked by a fresh line.
+        let before = elements(&v, &cx).len();
+        v.update_in(&mut cx, |b, window, cx| {
+            b.selected = vec![root];
+            b.paste_elements(&json, window, cx);
+        });
+        let els = elements(&v, &cx);
+        assert_eq!(els.len(), before + 2, "node + one line, nothing dangling");
+        let top = els[before..]
+            .iter()
+            .find(|e| e.mindmap.is_some())
+            .expect("the pasted node");
+        assert_eq!(top.mindmap.unwrap().parent, Some(root));
+        let link = els[before..]
+            .iter()
+            .find(|e| matches!(e.kind, ElementKind::Arrow(_)))
+            .expect("its line");
+        let ElementKind::Arrow(s) = &link.kind else {
+            unreachable!()
+        };
+        assert_eq!(s.start_anchor.map(|a| a.element_id), Some(root));
+        assert_eq!(s.end_anchor.map(|a| a.element_id), Some(top.id));
+        assert!(
+            v.read_with(&cx, |b, _| b.is_s_curve(&link.kind)),
+            "an S-curve branch"
+        );
+        let ElementKind::Arrow(orig) = &line.kind else {
+            unreachable!()
+        };
+        assert_eq!(s.width, orig.width, "as thick as the map's other lines");
+        // With nothing selected it starts its own map, without the loose line.
+        let before = elements(&v, &cx).len();
+        v.update_in(&mut cx, |b, window, cx| {
+            b.selected.clear();
+            b.paste_elements(&json, window, cx);
+        });
+        let els = elements(&v, &cx);
+        assert_eq!(els.len(), before + 1, "just the node");
+        assert_eq!(els[before].mindmap.unwrap().parent, None);
+    }
+
+    #[gpui::test]
+    fn a_selected_mind_map_node_grows_by_key_and_plus(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        cx.simulate_keystrokes("m");
+        click(&mut cx, at(600.0, 400.0));
+        cx.simulate_keystrokes("escape");
+        let (node, _) = mind_map_branch(&v, &cx);
+        let kids = |cx: &VisualTestContext| {
+            elements(&v, cx)
+                .iter()
+                .filter(|e| e.mindmap.is_some_and(|m| m.parent == Some(node.id)))
+                .count()
+        };
+        // Tab on the selected (not editing) node: a child, ready to type.
+        click(&mut cx, center(&node));
+        assert_eq!(v.read_with(&cx, |b, _| b.editing), None);
+        // Zoomed in since the map was made: the new node still matches it.
+        v.update(&mut cx, |b, _| b.scene.camera.zoom = 2.0);
+        cx.simulate_keystrokes("tab");
+        assert_eq!(kids(&cx), 1);
+        let size = |e: &Element| box_like(&e.kind).map(|(_, _, w, h, _)| (w, h));
+        let child = elements(&v, &cx)
+            .into_iter()
+            .find(|e| e.mindmap.is_some_and(|m| m.parent == Some(node.id)))
+            .unwrap();
+        assert_eq!(size(&child), size(&node), "the same size as its peers");
+        v.update(&mut cx, |b, _| b.scene.camera.zoom = 1.0);
+        assert!(v.read_with(&cx, |b, _| b.editing.is_some()), "typing in it");
+        cx.simulate_keystrokes("escape");
+        // The + on its open side adds another (the map has re-laid out).
+        let now = elements(&v, &cx)
+            .into_iter()
+            .find(|e| e.id == node.id)
+            .unwrap();
+        click(&mut cx, center(&now));
+        let side = node.mindmap.unwrap().side;
+        let index = if side == MindMapSide::Right { 1 } else { 3 };
+        let plus = v.read_with(&cx, |b, _| {
+            let n = b.scene.elements.iter().find(|e| e.id == node.id).unwrap();
+            crate::paint::connector_button_centers(&n.kind, b.scene.camera, b.bounds.get().origin)
+                [index]
+        });
+        assert_eq!(
+            v.read_with(&cx, |b, _| b.mindmap_grow_side(node.id, 4 - index)),
+            None,
+            "no + on the side facing its parent"
+        );
+        cx.simulate_mouse_down(plus, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(plus, MouseButton::Left, Modifiers::none());
+        assert_eq!(kids(&cx), 2);
     }
 
     #[gpui::test]

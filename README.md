@@ -522,7 +522,8 @@ The view handles these when it has focus (it focuses on a canvas click):
 | scroll · pinch | zoom |
 | hold `⌥` while dragging | snap to the grid |
 | click / shift-click / marquee-drag (Select tool) | select one / add / box-select (a grouped element brings its whole group) |
-| drag a line's middle handle | bend it (drag back onto the line to straighten); with `⇧`, also slide the peak along the line |
+| drag a line's middle dot · its side dots | bend it into an arc · into a wave or S (drag a dot back onto the line to flatten it); with `⇧` the middle dot also slides the peak along the line. A mind map's branches bend the same way along their S-curve |
+| `Tab` / `Enter` · the `+` beside a selected mind-map node | add a child / a sibling · a child on that side, ready to type; a copied branch pasted onto a selected node grows there |
 | drag a handle · the round grip above a selection | resize (corners scale; edge handles stretch one axis, on a single element or a group) · rotate |
 | double-click a page-card | open its page (via `OpenPageFn`) |
 | double-click text · `T`-click text | edit it — click a letter for the caret, drag / double-click to select |

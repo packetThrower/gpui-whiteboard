@@ -1096,7 +1096,20 @@ pub(crate) fn paint_segment(
     let stroke_px = (seg.width * z).max(MIN_STROKE_PX);
     let mut points = vec![p1f];
     let (dxw, _dyw) = (seg.x2 - seg.x1, seg.y2 - seg.y1);
+    // A wave (side dots moved), or a mind-map S-curve that's been bent:
+    // sample the painted path; the head follows its last step.
+    let s_curve = style == MindMapConnectorStyle::Bezier;
+    let bent_wave = seg.wavy() || (s_curve && seg.bend != 0.0);
     let (end_dx, end_dy) = match style {
+        MindMapConnectorStyle::Straight | MindMapConnectorStyle::Bezier if bent_wave => {
+            points.clear();
+            for p in seg.path(48, s_curve) {
+                let s = to_screen(p[0], p[1], cam, origin);
+                points.push([f32::from(s.x), f32::from(s.y)]);
+            }
+            let [a, b] = [points[points.len() - 2], points[points.len() - 1]];
+            (b[0] - a[0], b[1] - a[1])
+        }
         MindMapConnectorStyle::Straight => match seg.control() {
             // A bent line: sample the curve; the head follows its end tangent.
             Some(c) => {
@@ -1139,17 +1152,31 @@ pub(crate) fn paint_segment(
             (p2f[0] - m2f[0], p2f[1] - m2f[1])
         }
     };
+    let head = (seg.width * z * 6.0).max(8.0);
+    // An arrow's head points the way the line actually arrives — from a
+    // head's length back to the tip, not the curve's last instant (a mind
+    // map's S-curve ends level however steeply it comes in) — and the line
+    // stops at the head's base instead of running on to the tip.
+    let (dx, dy) = if arrow && points.len() > 2 {
+        let (far, _) = back_along(&points, head);
+        (p2f[0] - far[0], p2f[1] - far[1])
+    } else {
+        (end_dx, end_dy)
+    };
+    if arrow && points.len() >= 2 {
+        let (base, i) = back_along(&points, head * 0.45f32.cos() * 0.9);
+        points.truncate(i + 1);
+        points.push(base);
+    }
     paint_polyline(points.as_slice(), stroke_px, seg.style, ink, window);
     if !arrow {
         return;
     }
-    let (dx, dy) = (end_dx, end_dy);
     let len = (dx * dx + dy * dy).sqrt();
     if len < 1.0 {
         return;
     }
     let (ux, uy) = (dx / len, dy / len);
-    let head = (seg.width * z * 6.0).max(8.0);
     let (bx, by) = (f32::from(p2.x), f32::from(p2.y));
     let barb = |a: f32| {
         let (c, s) = (a.cos(), a.sin());
@@ -1293,6 +1320,30 @@ pub(crate) fn draw_handle(hx: f32, hy: f32, color: Hsla, window: &mut Window) {
     draw_filled_circle(hx, hy, HANDLE_HALF, color, window);
 }
 
+/// The point `d` px (straight-line) back from the end of polyline `pts`, and
+/// the index of the vertex before it — the start of the segment it lies on.
+fn back_along(pts: &[[f32; 2]], d: f32) -> ([f32; 2], usize) {
+    let tip = pts[pts.len() - 1];
+    let dist = |p: [f32; 2]| (p[0] - tip[0]).hypot(p[1] - tip[1]);
+    for i in (0..pts.len() - 1).rev() {
+        let (p, q) = (pts[i], pts[i + 1]);
+        let (dp, dq) = (dist(p), dist(q));
+        if dp >= d {
+            let f = (d - dq) / (dp - dq).max(1e-6);
+            return ([q[0] + (p[0] - q[0]) * f, q[1] + (p[1] - q[1]) * f], i);
+        }
+    }
+    (pts[0], 0)
+}
+
+/// A line's bend dot: a smaller handle than an endpoint's, so the two read
+/// apart.
+fn draw_bend_dot(hx: f32, hy: f32, color: Hsla, window: &mut Window) {
+    let r = HANDLE_HALF * 0.7;
+    draw_filled_circle(hx, hy, r + 1.0, hsla(0.0, 0.0, 1.0, 1.0), window);
+    draw_filled_circle(hx, hy, r, color, window);
+}
+
 /// Screen-space centers for the top/right/bottom/left connector buttons. Each
 /// button is pushed outward from the selected element while its line still
 /// starts at the true edge connector point.
@@ -1346,19 +1397,22 @@ pub(crate) fn paint_snap_points(
 
 pub(crate) fn paint_selection(
     kind: &ElementKind,
+    s_curve: bool,
     cam: Camera,
     origin: Point<Pixels>,
     color: Hsla,
     window: &mut Window,
 ) {
-    // Lines/arrows: a handle at each endpoint and one mid-curve to bend it (no
-    // box — its bbox can be degenerate)
-    // plus a rotate grip above.
+    // Lines/arrows: a handle at each endpoint, plus three smaller bend dots
+    // along the curve (no box — its bbox can be degenerate).
     if let ElementKind::Line(s) | ElementKind::Arrow(s) = kind {
-        let [bx, by] = s.bend_point();
-        for (wx, wy) in [(s.x1, s.y1), (s.x2, s.y2), (bx, by)] {
+        for (wx, wy) in [(s.x1, s.y1), (s.x2, s.y2)] {
             let p = to_screen(wx, wy, cam, origin);
             draw_handle(f32::from(p.x), f32::from(p.y), color, window);
+        }
+        for [wx, wy] in s.bend_handles(s_curve) {
+            let p = to_screen(wx, wy, cam, origin);
+            draw_bend_dot(f32::from(p.x), f32::from(p.y), color, window);
         }
         return;
     }
