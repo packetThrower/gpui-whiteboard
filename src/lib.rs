@@ -1328,10 +1328,8 @@ impl WhiteboardView {
         let node_h = MINDMAP_NODE_H / zoom;
         let gap_x = MINDMAP_BRANCH_GAP_X / zoom;
         let gap_y = MINDMAP_BRANCH_GAP_Y / zoom;
-        let stroke = Some(0x2563ebff);
-        let root_fill = Some(0xdbeafeff);
-        let node_fill = Some(0xffffffff);
-
+        // No fixed colors: like a hand-drawn shape, the map draws in the
+        // theme's ink (lines, borders and labels) and follows theme changes.
         let add_node = |scene: &mut Scene,
                         next_id: &mut u64,
                         x: f32,
@@ -1339,7 +1337,6 @@ impl WhiteboardView {
                         w: f32,
                         h: f32,
                         label: &str,
-                        fill: Option<u32>,
                         mindmap: Option<MindMapNodeMeta>| {
             let id = *next_id;
             *next_id += 1;
@@ -1353,10 +1350,10 @@ impl WhiteboardView {
                     width: NIB / zoom,
                     rotation: 0.0,
                 }),
-                stroke,
-                fill,
+                stroke: None,
+                fill: None,
                 label: Some(label.to_string()),
-                label_color: Some(0x0f172aff),
+                label_color: None,
                 styles: Vec::new(),
                 mindmap,
                 group: None,
@@ -1372,7 +1369,6 @@ impl WhiteboardView {
             root_w,
             root_h,
             "Central topic",
-            root_fill,
             Some(MindMapNodeMeta {
                 parent: None,
                 side: MindMapSide::Right,
@@ -1389,7 +1385,6 @@ impl WhiteboardView {
             node_w,
             node_h,
             "Branch 1",
-            node_fill,
             Some(MindMapNodeMeta {
                 parent: Some(root_id),
                 side: MindMapSide::Right,
@@ -1406,7 +1401,6 @@ impl WhiteboardView {
             node_w,
             node_h,
             "Branch 2",
-            node_fill,
             Some(MindMapNodeMeta {
                 parent: Some(root_id),
                 side: MindMapSide::Right,
@@ -1423,7 +1417,6 @@ impl WhiteboardView {
             node_w,
             node_h,
             "Branch 3",
-            node_fill,
             Some(MindMapNodeMeta {
                 parent: Some(root_id),
                 side: MindMapSide::Left,
@@ -1440,7 +1433,6 @@ impl WhiteboardView {
             node_w,
             node_h,
             "Branch 4",
-            node_fill,
             Some(MindMapNodeMeta {
                 parent: Some(root_id),
                 side: MindMapSide::Left,
@@ -1486,7 +1478,7 @@ impl WhiteboardView {
                     bend_l: 0.0,
                     bend_r: 0.0,
                 }),
-                stroke,
+                stroke: None,
                 fill: None,
                 label: None,
                 label_color: None,
@@ -1549,8 +1541,8 @@ impl WhiteboardView {
         let node_h = FLOWCHART_NODE_H / zoom;
         let gap_y = FLOWCHART_GAP_Y / zoom;
         let branch_gap_x = FLOWCHART_BRANCH_GAP_X / zoom;
-        let stroke = Some(0x0f172aff);
-        let fill = Some(0xffffffff);
+        // No fixed colors: the chart draws in the theme's ink, like a
+        // hand-drawn shape, and follows theme changes.
 
         let add_box = |scene: &mut Scene, next_id: &mut u64, kind: ElementKind, label: &str| {
             let id = *next_id;
@@ -1558,10 +1550,10 @@ impl WhiteboardView {
             scene.elements.push(Element {
                 id,
                 kind,
-                stroke,
-                fill,
+                stroke: None,
+                fill: None,
                 label: Some(label.to_string()),
-                label_color: Some(0x0f172aff),
+                label_color: None,
                 styles: Vec::new(),
                 group: None,
                 mindmap: None,
@@ -1604,7 +1596,7 @@ impl WhiteboardView {
                     bend_l: 0.0,
                     bend_r: 0.0,
                 }),
-                stroke,
+                stroke: None,
                 fill: None,
                 label: None,
                 label_color: None,
@@ -2169,6 +2161,11 @@ impl WhiteboardView {
         self.next_id += 1;
         // Sized like the map's other branches (drawn at whatever zoom the map
         // was made at), not at today's zoom.
+        // Colored like them too: a map from before maps followed the theme
+        // keeps its own colors.
+        let (stroke, fill, label_color) = self
+            .mindmap_peer(parent)
+            .map_or((None, None, None), |e| (e.stroke, e.fill, e.label_color));
         let (w, h, border) = self.mindmap_peer_box(parent).unwrap_or((
             MINDMAP_NODE_W / zoom,
             MINDMAP_NODE_H / zoom,
@@ -2201,10 +2198,10 @@ impl WhiteboardView {
                 width: border,
                 rotation: 0.0,
             }),
-            stroke: Some(0x2563ebff),
-            fill: Some(0xffffffff),
+            stroke,
+            fill,
             label: Some(label.to_string()),
-            label_color: Some(0x0f172aff),
+            label_color,
             styles: Vec::new(),
             group: None,
             mindmap: Some(MindMapNodeMeta {
@@ -2224,26 +2221,30 @@ impl WhiteboardView {
 
     /// The arrow from mind-map node `parent` to its child `child` on `side`,
     /// anchored at both ends (painted as the map's connector style).
-    /// `(w, h, border width)` of a branch node in `parent`'s map — what a new
-    /// node there should match. `None` while the map has only its root.
-    fn mindmap_peer_box(&self, parent: u64) -> Option<(f32, f32, f32)> {
+    /// A branch node in `parent`'s map — what a new node there should match
+    /// (size, border, colors). `None` while the map has only its root.
+    fn mindmap_peer(&self, parent: u64) -> Option<&Element> {
         let root = self.mindmap_root_of(parent);
-        self.scene.elements.iter().find_map(|e| match &e.kind {
-            ElementKind::RoundRect(b)
-                if e.mindmap.is_some_and(|m| m.parent.is_some())
-                    && self.mindmap_root_of(e.id) == root =>
-            {
-                Some((b.w, b.h, b.width))
-            }
-            _ => None,
+        self.scene.elements.iter().find(|e| {
+            matches!(e.kind, ElementKind::RoundRect(_))
+                && e.mindmap.is_some_and(|m| m.parent.is_some())
+                && self.mindmap_root_of(e.id) == root
         })
+    }
+
+    /// `(w, h, border width)` of [`Self::mindmap_peer`].
+    fn mindmap_peer_box(&self, parent: u64) -> Option<(f32, f32, f32)> {
+        match self.mindmap_peer(parent)?.kind {
+            ElementKind::RoundRect(b) => Some((b.w, b.h, b.width)),
+            _ => None,
+        }
     }
 
     fn push_mindmap_link(&mut self, parent: u64, child: u64, side: MindMapSide) {
         let zoom = self.scene.camera.zoom.max(MIN_ZOOM);
-        // As thick as the map's other branch lines.
+        // As thick, and colored, as the map's other branch lines.
         let root = self.mindmap_root_of(parent);
-        let width = self
+        let (width, stroke) = self
             .scene
             .elements
             .iter()
@@ -2252,11 +2253,11 @@ impl WhiteboardView {
                     if s.start_anchor
                         .is_some_and(|a| self.mindmap_root_of(a.element_id) == root) =>
                 {
-                    Some(s.width)
+                    Some((s.width, e.stroke))
                 }
                 _ => None,
             })
-            .unwrap_or(NIB / zoom);
+            .unwrap_or((NIB / zoom, None));
         let start_anchor = SegmentAnchor {
             element_id: parent,
             connector: match side {
@@ -2292,7 +2293,7 @@ impl WhiteboardView {
                 bend_l: 0.0,
                 bend_r: 0.0,
             }),
-            stroke: Some(0x2563ebff),
+            stroke,
             fill: None,
             label: None,
             label_color: None,
@@ -10555,6 +10556,57 @@ mod board_tests {
         let els = elements(&v, &cx);
         assert_eq!(els.len(), before + 1, "just the node");
         assert_eq!(els[before].mindmap.unwrap().parent, None);
+    }
+
+    #[gpui::test]
+    fn starter_charts_follow_the_theme(cx: &mut TestAppContext) {
+        let (v, mut cx) = board(cx, false);
+        // New flowcharts and mind maps carry no colors of their own: they
+        // draw in the theme's ink, like a hand-drawn shape.
+        cx.simulate_keystrokes("f");
+        click(&mut cx, at(300.0, 300.0));
+        cx.simulate_keystrokes("escape m");
+        click(&mut cx, at(900.0, 400.0));
+        cx.simulate_keystrokes("escape");
+        let els = elements(&v, &cx);
+        assert!(els.len() > 8);
+        for e in &els {
+            assert_eq!(
+                (e.stroke, e.fill, e.label_color),
+                (None, None, None),
+                "{e:?}"
+            );
+        }
+        // A map from before keeps its colors as it grows.
+        let (node, _) = mind_map_branch(&v, &cx);
+        v.update(&mut cx, |b, _| {
+            for e in &mut b.scene.elements {
+                if e.mindmap.is_some() {
+                    (e.stroke, e.fill, e.label_color) = (Some(1), Some(2), Some(3));
+                } else {
+                    e.stroke = Some(4);
+                }
+            }
+        });
+        click(&mut cx, center(&node));
+        cx.simulate_keystrokes("tab");
+        let els = elements(&v, &cx);
+        let child = els
+            .iter()
+            .find(|e| e.mindmap.is_some_and(|m| m.parent == Some(node.id)))
+            .unwrap();
+        assert_eq!(
+            (child.stroke, child.fill, child.label_color),
+            (Some(1), Some(2), Some(3))
+        );
+        let link = els
+            .iter()
+            .find(|e| {
+                matches!(&e.kind, ElementKind::Arrow(s)
+                    if s.end_anchor.is_some_and(|a| a.element_id == child.id))
+            })
+            .unwrap();
+        assert_eq!(link.stroke, Some(4));
     }
 
     #[gpui::test]
