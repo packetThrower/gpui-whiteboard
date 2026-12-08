@@ -486,6 +486,14 @@ pub struct SegGeom {
     /// boards.
     #[serde(default = "half", skip_serializing_if = "is_half")]
     pub bend_at: f32,
+    /// The two side bend dots, halfway from each end to the middle one: how
+    /// far each pushes the line off its base path, × length, like `bend`.
+    /// With either set the line is a smooth wave through all three dots
+    /// instead of `bend`'s single arc. Absent in older boards.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bend_l: f32,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub bend_r: f32,
 }
 
 fn is_zero(v: &f32) -> bool {
@@ -557,8 +565,137 @@ impl SegGeom {
         (((p[0] - self.x1) * dx + (p[1] - self.y1) * dy) / len2).clamp(0.25, 0.75)
     }
 
+    /// Has a side bend dot moved — is the line a wave rather than one arc?
+    pub fn wavy(&self) -> bool {
+        self.bend_l != 0.0 || self.bend_r != 0.0
+    }
+
+    /// Where along the line the three bend dots sit (left, middle, right), as
+    /// fractions of the way from (x1, y1): the sides halfway to each end.
+    fn bend_knots(&self) -> [f32; 3] {
+        let a = self.bend_at();
+        [a / 2.0, a, (1.0 + a) / 2.0]
+    }
+
+    /// How far off the base path the line runs at `t`, × length: a smooth
+    /// curve through 0 at both ends and each dot's bend (Catmull-Rom tangents
+    /// on the uneven knots, cubic Hermite between them).
+    fn offset_at(&self, t: f32) -> f32 {
+        let [k0, k1, k2] = self.bend_knots();
+        let ts = [0.0, k0, k1, k2, 1.0];
+        let vs = [0.0, self.bend_l, self.bend, self.bend_r, 0.0];
+        let slope = |i: usize| {
+            let (a, b) = (i.saturating_sub(1), (i + 1).min(4));
+            (vs[b] - vs[a]) / (ts[b] - ts[a])
+        };
+        let i = (0..4).find(|&i| t <= ts[i + 1]).unwrap_or(3);
+        let h = ts[i + 1] - ts[i];
+        let u = ((t - ts[i]) / h).clamp(0.0, 1.0);
+        let (u2, u3) = (u * u, u * u * u);
+        (2.0 * u3 - 3.0 * u2 + 1.0) * vs[i]
+            + (u3 - 2.0 * u2 + u) * h * slope(i)
+            + (-2.0 * u3 + 3.0 * u2) * vs[i + 1]
+            + (u3 - u2) * h * slope(i + 1)
+    }
+
+    /// The base path at `t`, before any bend: the straight chord, or a mind
+    /// map's S-curve (a cubic leaving and entering level, as it's painted).
+    fn base_at(&self, t: f32, s_curve: bool) -> [f32; 2] {
+        let (p1, p2) = ([self.x1, self.y1], [self.x2, self.y2]);
+        if !s_curve {
+            return [p1[0] + (p2[0] - p1[0]) * t, p1[1] + (p2[1] - p1[1]) * t];
+        }
+        let dx = p2[0] - p1[0];
+        let (c1, c2) = ([p1[0] + dx * 0.35, p1[1]], [p2[0] - dx * 0.35, p2[1]]);
+        let u = 1.0 - t;
+        let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+        [
+            a * p1[0] + b * c1[0] + c * c2[0] + d * p2[0],
+            a * p1[1] + b * c1[1] + c * c2[1] + d * p2[1],
+        ]
+    }
+
+    /// The point `off × length` off the base path at `t`, to the bend side.
+    fn bent_at(&self, t: f32, off: f32, s_curve: bool) -> [f32; 2] {
+        let [bx, by] = self.base_at(t, s_curve);
+        let (dx, dy) = (self.x2 - self.x1, self.y2 - self.y1);
+        [bx - dy * off, by + dx * off]
+    }
+
+    /// The side dots' bends as the line is drawn now: their own once one has
+    /// moved; on a single arc (a quadratic, not a wave), how far the arc
+    /// runs off the chord at their knots — so the dots sit on the arc and a
+    /// first drag picks up from its shape.
+    pub fn side_bends(&self, s_curve: bool) -> [f32; 2] {
+        if s_curve || self.wavy() || self.bend == 0.0 {
+            return [self.bend_l, self.bend_r];
+        }
+        let (dx, dy) = (self.x2 - self.x1, self.y2 - self.y1);
+        let len2 = (dx * dx + dy * dy).max(1e-6);
+        // Each sample's (along, off): its projection on the chord and its
+        // offset across it, both as fractions of the length.
+        let samples: Vec<[f32; 2]> = self
+            .points(64)
+            .iter()
+            .map(|p| {
+                let (rx, ry) = (p[0] - self.x1, p[1] - self.y1);
+                [(rx * dx + ry * dy) / len2, (rx * -dy + ry * dx) / len2]
+            })
+            .collect();
+        let k = self.bend_knots();
+        [k[0], k[2]].map(|t| {
+            samples
+                .windows(2)
+                .find(|w| (w[0][0] - t) * (w[1][0] - t) <= 0.0)
+                .map_or(0.0, |w| {
+                    let f = (t - w[0][0]) / (w[1][0] - w[0][0]).max(1e-6);
+                    w[0][1] + (w[1][1] - w[0][1]) * f
+                })
+        })
+    }
+
+    /// The three bend dots (left, middle, right) — on the line, where the
+    /// handles draw. `s_curve` for a mind map's S-shaped branch.
+    pub fn bend_handles(&self, s_curve: bool) -> [[f32; 2]; 3] {
+        let k = self.bend_knots();
+        let [l, r] = self.side_bends(s_curve);
+        let b = [l, self.bend, r];
+        [0, 1, 2].map(|i| self.bent_at(k[i], b[i], s_curve))
+    }
+
+    /// The bend for dot `which` (0 left, 1 middle, 2 right) that puts it
+    /// nearest world point `p`, keeping where along the line it sits.
+    pub fn bend_toward_at(&self, which: usize, p: [f32; 2], s_curve: bool) -> f32 {
+        let (dx, dy) = (self.x2 - self.x1, self.y2 - self.y1);
+        let len2 = dx * dx + dy * dy;
+        if len2 < 1e-6 {
+            return 0.0;
+        }
+        let [mx, my] = self.base_at(self.bend_knots()[which], s_curve);
+        ((p[0] - mx) * -dy + (p[1] - my) * dx) / len2
+    }
+
+    /// `n + 1` points along the line as painted, ends included. `s_curve`
+    /// for a mind map's S-shaped branch.
+    pub fn path(&self, n: usize, s_curve: bool) -> Vec<[f32; 2]> {
+        if !s_curve && !self.wavy() {
+            return self.points(n);
+        }
+        let flat = self.bend == 0.0 && !self.wavy();
+        (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                let off = if flat { 0.0 } else { self.offset_at(t) };
+                self.bent_at(t, off, s_curve)
+            })
+            .collect()
+    }
+
     /// `n + 1` points along the line, ends included.
     pub fn points(&self, n: usize) -> Vec<[f32; 2]> {
+        if self.wavy() {
+            return self.path(n, false);
+        }
         let (p1, p2) = ([self.x1, self.y1], [self.x2, self.y2]);
         let Some(c) = self.control() else {
             return vec![p1, p2];

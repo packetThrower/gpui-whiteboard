@@ -278,7 +278,12 @@ pub(crate) fn bbox(kind: &ElementKind) -> (f32, f32, f32, f32) {
     }
     match kind {
         ElementKind::Draw(s) => aabb(&s.points),
-        ElementKind::Line(s) | ElementKind::Arrow(s) => aabb(&s.points(16)),
+        // Both base paths: a mind map's S-curve bends off a different one.
+        ElementKind::Line(s) | ElementKind::Arrow(s) => {
+            let mut pts = s.points(16);
+            pts.extend(s.path(16, true));
+            aabb(&pts)
+        }
         ElementKind::Embed(em) => (em.x, em.y, em.x + em.w, em.y + em.h),
         // Handled above (all box-like kinds go through `box_like`).
         ElementKind::Rect(_)

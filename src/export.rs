@@ -125,7 +125,17 @@ fn unit_polygon(b: &BoxGeom, unit: &[(f32, f32)]) -> Vec<Seg> {
 fn segment(s: &SegGeom, arrow: bool, style: MindMapConnectorStyle, ink: u32) -> Vec<DrawItem> {
     let (p1, p2) = ([s.x1, s.y1], [s.x2, s.y2]);
     let dx = s.x2 - s.x1;
+    let s_curve = style == MindMapConnectorStyle::Bezier;
     let (path, end_dir) = match style {
+        MindMapConnectorStyle::Straight | MindMapConnectorStyle::Bezier
+            if s.wavy() || (s_curve && s.bend != 0.0) =>
+        {
+            let pts = s.path(48, s_curve);
+            let [a, b] = [pts[pts.len() - 2], pts[pts.len() - 1]];
+            let mut path = vec![Seg::Move(p1)];
+            path.extend(pts[1..].iter().map(|&p| Seg::Line(p)));
+            (path, [b[0] - a[0], b[1] - a[1]])
+        }
         MindMapConnectorStyle::Straight => match s.control() {
             Some(c) => (
                 vec![Seg::Move(p1), Seg::Quad(c, p2)],
