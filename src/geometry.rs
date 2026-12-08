@@ -367,6 +367,28 @@ pub(crate) fn connector_world_pos_in(
 
 /// Whether `(wx, wy)` falls within an element's bounds, padded by `pad` (world).
 pub(crate) fn hit_test(kind: &ElementKind, wx: f32, wy: f32, pad: f32) -> bool {
+    hit_test_as(kind, false, wx, wy, pad)
+}
+
+/// [`hit_test`], for a line drawn as a mind map's S-curve when `s_curve`.
+/// A line hits along its drawn path, within `pad` of its stroke — not
+/// anywhere in its bounding box, which on a curve covers the lines beside it
+/// (a mind map's middle branch sits inside its neighbours' boxes).
+pub(crate) fn hit_test_as(kind: &ElementKind, s_curve: bool, wx: f32, wy: f32, pad: f32) -> bool {
+    if let ElementKind::Line(s) | ElementKind::Arrow(s) = kind {
+        let reach = pad + s.width / 2.0;
+        return s.path(48, s_curve).windows(2).any(|w| {
+            let ([ax, ay], [bx, by]) = (w[0], w[1]);
+            let (dx, dy) = (bx - ax, by - ay);
+            let len2 = dx * dx + dy * dy;
+            let t = if len2 > 0.0 {
+                (((wx - ax) * dx + (wy - ay) * dy) / len2).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            (wx - ax - t * dx).hypot(wy - ay - t * dy) <= reach
+        });
+    }
     let (x0, y0, x1, y1) = bbox(kind);
     wx >= x0 - pad && wx <= x1 + pad && wy >= y0 - pad && wy <= y1 + pad
 }

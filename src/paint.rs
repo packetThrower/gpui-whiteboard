@@ -1503,6 +1503,32 @@ pub(crate) fn paint_marquee(
     }
 }
 
+/// A thin outline around one member of a multi-selection (its world bbox
+/// `(x0, y0, x1, y1)`, padded a few px), so each selected element shows —
+/// the shared handles alone mark only the whole selection's corners.
+pub(crate) fn paint_member_outline(
+    bb: (f32, f32, f32, f32),
+    cam: Camera,
+    origin: Point<Pixels>,
+    color: Hsla,
+    window: &mut Window,
+) {
+    const PAD: f32 = 4.0;
+    let a = to_screen(bb.0, bb.1, cam, origin);
+    let b = to_screen(bb.2, bb.3, cam, origin);
+    let (x0, y0) = (f32::from(a.x) - PAD, f32::from(a.y) - PAD);
+    let (x1, y1) = (f32::from(b.x) + PAD, f32::from(b.y) + PAD);
+    let mut pb = PathBuilder::stroke(px(1.5));
+    pb.move_to(point(px(x0), px(y0)));
+    pb.line_to(point(px(x1), px(y0)));
+    pb.line_to(point(px(x1), px(y1)));
+    pb.line_to(point(px(x0), px(y1)));
+    pb.close();
+    if let Ok(p) = pb.build() {
+        window.paint_path(p, color);
+    }
+}
+
 pub(crate) fn paint_alignment_guides(
     guides: AlignmentGuides,
     bounds: Bounds<Pixels>,
