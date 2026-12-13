@@ -57,6 +57,19 @@ use gpui::{
 };
 use serde::{Deserialize, Serialize};
 
+gpui::actions!(gpui_whiteboard, [GrowMindMap]);
+
+/// The whiteboard's key context; [`bind_keys`] scopes its bindings to it.
+const KEY_CONTEXT: &str = "Whiteboard";
+
+/// Bind the board's keys. Call once at startup. Tab has to be a binding, not
+/// just a key handler: a host whose root binds Tab for focus traversal (GPUI
+/// Kit's `Root` does) would otherwise take it before a selected mind-map node
+/// can grow a child.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([gpui::KeyBinding::new("tab", GrowMindMap, Some(KEY_CONTEXT))]);
+}
+
 /// Zoom is clamped to this range (also guards the world↔screen math against a
 /// zero/negative factor from hand-edited JSON).
 const MIN_ZOOM: f32 = 0.1;
@@ -148,6 +161,9 @@ const FLOWCHART_NODE_W: f32 = 180.0;
 const FLOWCHART_NODE_H: f32 = 52.0;
 const FLOWCHART_GAP_Y: f32 = 92.0;
 const FLOWCHART_BRANCH_GAP_X: f32 = 240.0;
+/// The flowchart starter's Decision diamond, as multiples of the node size.
+const DECISION_W: f32 = 1.15;
+const DECISION_H: f32 = 1.8;
 /// Longest edge of a freshly placed image, screen px (aspect preserved).
 const IMAGE_PLACE_PX: f32 = 280.0;
 
@@ -1632,14 +1648,18 @@ impl WhiteboardView {
             }),
             "Process",
         );
+        // A diamond's label fits its inscribed half-size rectangle, so at the
+        // other nodes' size "Decision" shrank to a fraction of their text.
+        // Taller and a little wider, it reads at their size.
+        let (dw, dh) = (node_w * DECISION_W, node_h * DECISION_H);
         let decision_id = add_box(
             &mut self.scene,
             &mut self.next_id,
             ElementKind::Diamond(BoxGeom {
-                x: center_x - node_w / 2.0,
-                y: center_y + gap_y - node_h / 2.0,
-                w: node_w,
-                h: node_h,
+                x: center_x - dw / 2.0,
+                y: center_y + gap_y - dh / 2.0,
+                w: dw,
+                h: dh,
                 width: NIB / zoom,
                 rotation: 0.0,
             }),
@@ -5693,6 +5713,26 @@ impl WhiteboardView {
         }
     }
 
+    /// Tab (see [`bind_keys`]): a mind-map node being edited or selected
+    /// adds a child; anything else lets Tab go on to the host (focus
+    /// traversal).
+    fn on_grow_mind_map(&mut self, _: &GrowMindMap, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.editing {
+            if self.marked_range.is_none() && self.is_mindmap_node(id) {
+                self.commit_text(window, cx);
+                self.add_mindmap_relative(id, false, window, cx);
+                return;
+            }
+        } else if let Some(id) = self
+            .selected_single()
+            .filter(|&id| self.is_mindmap_node(id))
+            && self.add_mindmap_relative(id, false, window, cx)
+        {
+            return;
+        }
+        cx.propagate();
+    }
+
     /// Enter edit mode on text `id`, placing the caret at byte offset `at`.
     fn begin_text_edit(&mut self, id: u64, at: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.editing = Some(id);
@@ -8385,6 +8425,8 @@ impl Render for WhiteboardView {
             root
         };
         root.on_pinch(cx.listener(Self::on_pinch))
+            .key_context(KEY_CONTEXT)
+            .on_action(cx.listener(Self::on_grow_mind_map))
             .on_key_down(cx.listener(Self::on_key))
             // Files dragged from the OS land as `ExternalPaths`; hand them to the
             // host (which imports any images) at the drop point.
@@ -10027,6 +10069,34 @@ mod board_tests {
         assert_eq!(v.read_with(&cx, |b, _| b.tool), Tool::Pan);
     }
 
+    /// The starter's Decision label reads at the same size as the other
+    /// nodes' labels, not shrunk to fit a node-sized diamond.
+    #[test]
+    fn flowchart_decision_label_matches_the_other_nodes() {
+        let font = Font::default();
+        let (w, h) = (FLOWCHART_NODE_W, FLOWCHART_NODE_H);
+        let rr = ElementKind::RoundRect(BoxGeom {
+            x: 0.0,
+            y: 0.0,
+            w,
+            h,
+            width: 1.0,
+            rotation: 0.0,
+        });
+        let (dw, dh) = (w * DECISION_W, h * DECISION_H);
+        let dm = ElementKind::Diamond(BoxGeom {
+            x: 0.0,
+            y: 0.0,
+            w: dw,
+            h: dh,
+            width: 1.0,
+            rotation: 0.0,
+        });
+        let process = shape_label_block(&font, &rr, 0.0, 0.0, w, h, "Process").size;
+        let decision = shape_label_block(&font, &dm, 0.0, 0.0, dw, dh, "Decision").size;
+        assert_eq!(decision, process);
+    }
+
     #[gpui::test]
     fn flowchart_seed_is_linked_boxes(cx: &mut TestAppContext) {
         let (v, mut cx) = board(cx, false);
@@ -10661,6 +10731,41 @@ mod board_tests {
             .expect("its line")
             .clone();
         (node, line)
+    }
+
+    gpui::actions!(test_host, [HostTab]);
+
+    /// With a host binding Tab outside the board (GPUI Kit's Root binds it
+    /// for focus traversal), Tab on a selected mind-map node still adds a
+    /// child, and with nothing to grow it falls through to the host.
+    #[gpui::test]
+    fn tab_grows_a_mind_map_despite_a_host_tab_binding(cx: &mut TestAppContext) {
+        let host_tabs = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            cx.bind_keys([gpui::KeyBinding::new("tab", HostTab, None)]);
+            super::bind_keys(cx);
+            let n = host_tabs.clone();
+            cx.on_action(move |_: &HostTab, _| n.set(n.get() + 1));
+        });
+        let (v, mut cx) = board(cx, false);
+        cx.simulate_keystrokes("m");
+        click(&mut cx, at(600.0, 400.0));
+        cx.simulate_keystrokes("escape");
+        let (node, _) = mind_map_branch(&v, &cx);
+        click(&mut cx, center(&node));
+        cx.simulate_keystrokes("tab");
+        let children = elements(&v, &cx)
+            .iter()
+            .filter(|e| e.mindmap.is_some_and(|m| m.parent == Some(node.id)))
+            .count();
+        assert_eq!(children, 1, "Tab added a child");
+        assert_eq!(host_tabs.get(), 0);
+        // The new child opened for editing; Esc commits it, Esc again clears
+        // the selection.
+        cx.simulate_keystrokes("escape escape");
+        assert!(v.read_with(&cx, |b, _| b.editing.is_none() && b.selected.is_empty()));
+        cx.simulate_keystrokes("tab");
+        assert_eq!(host_tabs.get(), 1, "nothing to grow: Tab reaches the host");
     }
 
     #[gpui::test]
