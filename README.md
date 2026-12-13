@@ -112,6 +112,9 @@ gpui-whiteboard = "0.7"
 use std::rc::Rc;
 use gpui_whiteboard::{Scene, WhiteboardStyle, WhiteboardView};
 
+// Once at startup: the board's key bindings (Tab grows a mind map).
+gpui_whiteboard::bind_keys(cx);
+
 // Build the view over a scene (a fresh `Scene::default()` or `Scene::from_json`
 // of a stored board). Call inside `cx.new(..)`.
 let board = cx.new(|cx| {

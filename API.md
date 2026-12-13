@@ -81,6 +81,7 @@ world-space `f32` (see [`Camera`](#camera)).
 | [`FontPick`](#fontpick) | enum | `Upload \| Default` | Which face the Font flyout offers |
 | [`Template`](#template) | struct | `{ id, name, elements }` | A reusable, stampable element group |
 | [`Template::from_json`](#templatefrom_json) | assoc fn | `fn from_json(id: i64, name: impl Into<String>, elements_json: &str) -> Self` | Build from the host's stored row |
+| [`bind_keys`](#bind_keys) | fn | `fn bind_keys(cx: &mut App)` | Bind the board's keys (Tab); call once at startup |
 | [`WhiteboardView`](#whiteboardview) | struct | `impl Render + Focusable` | The board entity: canvas + entire editing UI |
 | [`WhiteboardView::new`](#whiteboardviewnew) | constructor | `fn new(scene, style, cx) -> Self` | Build a view over a scene |
 | [`WhiteboardView::new_read_only`](#read-only-mode) | constructor | `fn new_read_only(scene, style, cx) -> Self` | Build a read-only view (no toolbar, no editing) |
@@ -1162,6 +1163,20 @@ Build a template from the host's stored row.
 
 **Returns** — the `Template`. **Never panics**: malformed JSON yields an empty
 (still-listable) template rather than an error.
+
+---
+
+## `bind_keys`
+
+```rust
+pub fn bind_keys(cx: &mut App)
+```
+
+Bind the board's keys, scoped to its `Whiteboard` key context. Call once at
+startup. Today that's Tab, which grows a selected (or edited) mind-map node a
+child. It has to be a binding: a host whose root binds Tab for focus
+traversal (GPUI Kit's `Root` does) would otherwise take Tab before the board
+sees it. With nothing to grow, Tab passes on to the host.
 
 ---
 
